@@ -19,20 +19,10 @@
 
 ## 在 Agent2API 中安装
 
-### 方式一：插件市场直接搜索安装
-
-将本插件目录作为独立的 GitHub 公开仓库推送，并在仓库 **Topics** 中添加 **`magpie-plugin`** 标签：
-
-1. 推送 `magpie-plugin-hubway/` 目录内的文件到独立的 GitHub 公开仓库（确保 `package.json` 和 `index.mjs` 位于仓库根目录）。
-2. 在 GitHub 仓库的 **About → Topics** 中添加 `magpie-plugin`。
-3. 等待社区插件聚合目录同步（Agent2API 客户端默认每 6 小时自动刷新目录，也可在设置中手动刷新），即可直接在 Agent2API **「插件 → 提供商插件」** 中搜索 **`hubway`** 一键安装。
-
-### 方式二：通过 GitHub 仓库地址直接安装（无需等待收录，也无需下载到本地）
-
-在 Agent2API **「插件」** 页面的远程安装入口中，直接输入你的 GitHub 仓库地址即可拉取安装：
-
-- `sudojia/magpie-plugin-hubway`
-- 或 `https://github.com/sudojia/magpie-plugin-hubway`
+- **插件市场搜索**：打开 Agent2API → **「插件 → 提供商插件」**，搜索 **`hubway`** 一键安装。
+- **GitHub 仓库安装**：在 Agent2API **「插件」** 的远程安装中输入：
+  - `sudojia/magpie-plugin-hubway`
+  - 或 `https://github.com/sudojia/magpie-plugin-hubway`
 
 ## 在 `magpie` 中安装
 
@@ -59,4 +49,3 @@ magpie accounts checkin
 ```sh
 node --test test/hubway.test.mjs
 ```
-
