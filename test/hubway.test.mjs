@@ -52,6 +52,12 @@ test("manifest and module exports satisfy Agent2API / Magpie loader contract", (
   assert.deepEqual(exportedFns, [HubwayPlugin])
 })
 
+test("browser sign-in declares that the plugin controls the browser", async () => {
+  const plugin = await HubwayPlugin(makeMockInput())
+  assert.equal(plugin.auth.methods[0].type, "oauth")
+  assert.equal(plugin.auth.methods[0].browserMode, "plugin")
+})
+
 test("check-in calculations match HUBWAY daily-benefits rules", () => {
   const today = "2026-12-11"
   const state = {

@@ -917,6 +917,7 @@ export const HubwayPlugin = async (input, options = {}) => {
         {
           type: "oauth",
           label: "HUBWAY 浏览器登录（支持自动签到）",
+          browserMode: "plugin",
           authorize: async (_inputs, ctx) => {
             const session = await openBrowserSession(loginUrl, {
               targetPrefix: targetPrefixes,
