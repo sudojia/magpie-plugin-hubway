@@ -201,6 +201,137 @@ export function cdpEvaluate(
   })
 }
 
+export function browserApiKeyPickerExpression(keys) {
+  const choices = (Array.isArray(keys) ? keys : []).map((item, index) => ({
+    value: String(item?.id || item?.name || `key-${index + 1}`),
+    name: String(item?.name || `Key ${index + 1}`),
+    groupName: String(item?.groupName || ""),
+    maskedKey: String(item?.maskedKey || ""),
+  }))
+  return `(() => {
+    const rootId = "__magpie_hubway_key_picker__";
+    const choices = ${JSON.stringify(choices)};
+    let root = document.getElementById(rootId);
+    if (!root) {
+      root = document.createElement("div");
+      root.id = rootId;
+      root.setAttribute("role", "dialog");
+      root.setAttribute("aria-modal", "true");
+      Object.assign(root.style, {
+        position: "fixed", inset: "0", zIndex: "2147483647", display: "flex",
+        alignItems: "center", justifyContent: "center", padding: "24px",
+        background: "rgba(3, 10, 16, 0.84)", backdropFilter: "blur(8px)",
+        fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+      });
+      const card = document.createElement("div");
+      Object.assign(card.style, {
+        width: "min(640px, calc(100vw - 32px))", maxHeight: "min(720px, calc(100vh - 48px))",
+        overflow: "auto", boxSizing: "border-box", padding: "24px", color: "#f4fbff",
+        background: "linear-gradient(145deg, #102029 0%, #071117 100%)",
+        border: "1px solid rgba(95, 234, 212, 0.32)", borderRadius: "20px",
+        boxShadow: "0 28px 90px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255,255,255,0.06)"
+      });
+      const title = document.createElement("div");
+      title.textContent = "选择用于 Agent2API 的 API Key";
+      Object.assign(title.style, { fontSize: "22px", fontWeight: "750", letterSpacing: "-0.02em" });
+      const hint = document.createElement("div");
+      hint.textContent = "请选择具备模型访问权限的 Key。通常应选择“全模型”分组；生图或专用分组可能无法获取模型列表。";
+      Object.assign(hint.style, { marginTop: "8px", marginBottom: "18px", color: "#9db4bf", fontSize: "13px", lineHeight: "1.55" });
+      const list = document.createElement("div");
+      Object.assign(list.style, { display: "grid", gap: "10px" });
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.textContent = "使用选中的 API Key";
+      Object.assign(confirm.style, {
+        width: "100%", marginTop: "18px", padding: "13px 16px", border: "0", borderRadius: "12px",
+        color: "#04211c", background: "linear-gradient(135deg, #5eead4, #2dd4bf)", fontSize: "14px",
+        fontWeight: "750", cursor: "pointer", opacity: "0.45"
+      });
+      confirm.disabled = true;
+      const footer = document.createElement("div");
+      footer.textContent = "插件只会保存选中的 Key，完整 Key 不会出现在账号备注或日志中。";
+      Object.assign(footer.style, { marginTop: "12px", color: "#718892", fontSize: "11.5px", lineHeight: "1.5" });
+
+      function applyChoice(value) {
+        window.__magpieHubwayKeyChoice = value;
+        for (const row of list.querySelectorAll("[data-magpie-key-choice]")) {
+          const active = row.getAttribute("data-magpie-key-choice") === value;
+          row.style.borderColor = active ? "#5eead4" : "rgba(126, 161, 174, 0.24)";
+          row.style.background = active ? "rgba(45, 212, 191, 0.13)" : "rgba(255, 255, 255, 0.035)";
+          row.style.boxShadow = active ? "0 0 0 1px rgba(94, 234, 212, 0.25)" : "none";
+        }
+        confirm.disabled = false;
+        confirm.style.opacity = "1";
+      }
+
+      for (const choice of choices) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.setAttribute("data-magpie-key-choice", choice.value);
+        Object.assign(row.style, {
+          width: "100%", padding: "14px 16px", boxSizing: "border-box", textAlign: "left",
+          color: "#f4fbff", background: "rgba(255, 255, 255, 0.035)", cursor: "pointer",
+          border: "1px solid rgba(126, 161, 174, 0.24)", borderRadius: "12px"
+        });
+        const name = document.createElement("div");
+        name.textContent = choice.name;
+        Object.assign(name.style, { fontSize: "15px", fontWeight: "700", marginBottom: "4px" });
+        const meta = document.createElement("div");
+        meta.textContent = [choice.groupName, choice.maskedKey].filter(Boolean).join(" · ");
+        Object.assign(meta.style, { color: "#8fd8cd", fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace", fontSize: "12px", lineHeight: "1.5" });
+        row.append(name, meta);
+        row.addEventListener("click", () => applyChoice(choice.value));
+        list.append(row);
+      }
+      confirm.addEventListener("click", () => {
+        if (window.__magpieHubwayKeyChoice) window.__magpieHubwayKeyConfirmed = true;
+      });
+      card.append(title, hint, list, confirm, footer);
+      root.append(card);
+      document.documentElement.append(root);
+      const previous = String(window.__magpieHubwayKeyChoice || "");
+      if (choices.some(choice => choice.value === previous)) applyChoice(previous);
+    }
+    const selected = String(window.__magpieHubwayKeyChoice || "");
+    const valid = choices.some(choice => choice.value === selected);
+    return {
+      selected: valid ? selected : "",
+      confirmed: valid && window.__magpieHubwayKeyConfirmed === true,
+      visible: Boolean(document.getElementById(rootId)),
+      count: choices.length
+    };
+  })()`
+}
+
+export async function chooseBrowserApiKey(
+  evaluate,
+  keys,
+  timeoutMs,
+  { pollMs = 500, emptyGraceMs = 15_000, signal } = {},
+) {
+  const choices = (Array.isArray(keys) ? keys : []).filter((item) => item?.id || item?.name)
+  if (!choices.length) return null
+  if (choices.length === 1) return String(choices[0].id || choices[0].name)
+  const expression = browserApiKeyPickerExpression(choices)
+  const deadline = Date.now() + timeoutMs
+  const emptyDeadline = Math.max(emptyGraceMs, pollMs * 4)
+  let emptySince = Date.now()
+  while (Date.now() < deadline && !signal?.aborted) {
+    try {
+      const value = await evaluate(expression)
+      if (value) {
+        emptySince = 0
+        if (value.confirmed && value.selected) return value.selected
+      } else if (!emptySince) {
+        emptySince = Date.now()
+      }
+      if (emptySince && Date.now() - emptySince >= emptyDeadline) return null
+    } catch {}
+    await sleep(pollMs, signal)
+  }
+  return null
+}
+
 export function waitForExit(child, timeoutMs) {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
   return new Promise((resolve) => {

@@ -6,7 +6,13 @@ import { fileURLToPath } from "node:url"
 
 import * as mod from "../index.mjs"
 import { HubwayPlugin, _internal } from "../index.mjs"
-import { browserArgs, cdpTarget, waitForBrowserSession } from "../browser.mjs"
+import {
+  browserApiKeyPickerExpression,
+  browserArgs,
+  cdpTarget,
+  chooseBrowserApiKey,
+  waitForBrowserSession,
+} from "../browser.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
@@ -130,6 +136,106 @@ test("web token sign-in verifies /auth/me and resolves existing API key", async 
   assert.equal(res.name, "garvey")
   assert.equal(res.metadata.panelToken, "jwt-token-1")
   assert.equal(res.metadata.refreshToken, "rt-1")
+  assert.equal(res.metadata.apiKeyId, "1")
+  assert.equal(res.metadata.apiKeyName, "Key #1")
+  assert.deepEqual(res.metadata.availableApiKeys, [
+    { id: "1", name: "Key #1", groupId: 7, groupName: "分组 7", maskedKey: "sk-exi...-123", status: "active" },
+  ])
+  assert.equal(Object.hasOwn(res.metadata.availableApiKeys[0], "key"), false)
+})
+
+test("web token sign-in lists account keys and requires an explicit choice when multiple exist", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  const keys = [
+    {
+      id: 11,
+      name: "images",
+      key: "sk-images-secret-b0b3",
+      group_id: 3,
+      group_name: "GPT [生图-原生]",
+      status: "active",
+    },
+    {
+      id: 22,
+      name: "codex",
+      key: "sk-codex-secret-2a8f",
+      group_id: 9,
+      group_name: "GPT-0.16 [全模型满智]",
+      status: "active",
+    },
+  ]
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url))
+    if (u.pathname === "/api/v1/auth/me") {
+      return jsonResponse({ code: 0, data: { id: 42, email: "user@example.com", username: "garvey" } })
+    }
+    if (u.pathname === "/api/v1/keys") return jsonResponse({ code: 0, data: { items: keys } })
+    throw new Error(`Unexpected fetch: ${u.href}`)
+  }
+
+  const plugin = await HubwayPlugin(makeMockInput())
+  const webMethod = plugin.auth.methods[1]
+  const prompt = await webMethod.ask({ accessToken: "jwt-token-1" })
+  assert.equal(prompt.key, "apiKeyId")
+  assert.equal(prompt.type, "select")
+  assert.deepEqual(prompt.options.map((item) => item.value), ["11", "22"])
+  assert.match(prompt.options[1].label, /codex/)
+  assert.match(prompt.options[1].label, /全模型满智/)
+  assert.equal(prompt.default, undefined)
+
+  const ambiguous = await webMethod.authorize({ accessToken: "jwt-token-1" })
+  assert.equal(ambiguous.type, "failed")
+  assert.match(ambiguous.error, /多把可用 API Key/)
+
+  const res = await webMethod.authorize({ accessToken: "jwt-token-1", apiKeyId: "22" })
+  assert.equal(res.type, "success")
+  assert.equal(res.key, "sk-codex-secret-2a8f")
+  assert.equal(res.metadata.apiKeyId, "22")
+  assert.equal(res.metadata.apiKeyName, "codex")
+  assert.equal(res.metadata.groupName, "GPT-0.16 [全模型满智]")
+  assert.equal(res.metadata.availableApiKeys.length, 2)
+  assert.ok(res.metadata.availableApiKeys.every((item) => !Object.hasOwn(item, "key")))
+})
+
+test("API key resolution honors a preferred name and never silently picks between multiple keys", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url))
+    if (u.pathname === "/api/v1/keys") {
+      return jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            { id: 1, name: "images", key: "sk-image-key-1111", group_id: 3, status: "active" },
+            { id: 2, name: "codex", key: "sk-codex-key-2222", group_id: 9, status: "active" },
+          ],
+        },
+      })
+    }
+    throw new Error(`Unexpected fetch: ${u.href}`)
+  }
+
+  const chosen = await _internal.resolvePanelApiKey("https://hubway.cc/api/v1", "jwt-1", {
+    autoCreate: false,
+    preferredKeyName: "codex",
+  })
+  assert.equal(chosen.apiKey, "sk-codex-key-2222")
+  assert.equal(chosen.apiKeyId, "2")
+
+  const ambiguous = await _internal.resolvePanelApiKey("https://hubway.cc/api/v1", "jwt-1", {
+    autoCreate: true,
+  })
+  assert.equal(ambiguous.apiKey, "")
+  assert.equal(ambiguous.needsSelection, true)
+  assert.equal(ambiguous.usableCount, 2)
 })
 
 test("web token sign-in still succeeds when account has no usable API key/group", async (t) => {
@@ -463,4 +569,97 @@ test("auth.loader resolves missing API key from panelToken and API key method va
 
   const rejected = await plugin.auth.methods[2].authorize({ key: "sk-bad" })
   assert.equal(rejected.type, "failed")
+})
+
+test("auth.loader restores the saved key id and rejects ambiguous legacy accounts", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  const saved = []
+  globalThis.fetch = async (url) => {
+    const u = new URL(String(url))
+    if (u.pathname === "/api/v1/keys") {
+      return jsonResponse({
+        code: 0,
+        data: {
+          items: [
+            { id: 1, name: "images", key: "sk-image-key-1111", group_id: 3, status: "active" },
+            { id: 2, name: "codex", key: "sk-codex-key-2222", group_id: 9, status: "active" },
+          ],
+        },
+      })
+    }
+    throw new Error(`Unexpected fetch: ${u.href}`)
+  }
+
+  const plugin = await HubwayPlugin(makeMockInput(saved))
+  const loaded = await plugin.auth.loader(async () => ({
+    type: "oauth",
+    access: "",
+    refresh: "rt-2",
+    expires: 0,
+    panelToken: "jwt-2",
+    metadata: { apiKeyId: "2" },
+  }))
+  assert.equal(loaded.apiKey, "sk-codex-key-2222")
+  assert.equal(saved[0].access, "sk-codex-key-2222")
+  assert.equal(saved[0].metadata.apiKeyId, "2")
+  assert.equal(saved[0].metadata.apiKeyName, "codex")
+
+  await assert.rejects(
+    () => plugin.auth.loader(async () => ({
+      type: "oauth",
+      access: "",
+      refresh: "rt-2",
+      expires: 0,
+      panelToken: "jwt-2",
+    })),
+    (err) => err?.status === 401 && /多把可用 API Key/.test(err.message),
+  )
+
+  await assert.rejects(
+    () => plugin.auth.loader(async () => ({
+      type: "oauth",
+      access: "",
+      refresh: "rt-2",
+      expires: 0,
+      panelToken: "jwt-2",
+      metadata: { apiKeyId: "999" },
+    })),
+    (err) => err?.status === 401 && /已不存在或已禁用/.test(err.message),
+  )
+})
+
+test("browser key picker displays masked keys and returns the confirmed choice", async () => {
+  const keys = [
+    { id: "11", name: "images", groupName: "GPT [生图]", maskedKey: "sk-ima...b0b3" },
+    { id: "22", name: "codex", groupName: "GPT [全模型]", maskedKey: "sk-cod...2a8f" },
+  ]
+  const expression = browserApiKeyPickerExpression(keys)
+  assert.doesNotThrow(() => new Function(expression))
+  assert.match(expression, /选择用于 Agent2API 的 API Key/)
+  assert.match(expression, /sk-cod\.\.\.2a8f/)
+  assert.doesNotMatch(expression, /sk-codex-full-secret/)
+
+  let calls = 0
+  const chosen = await chooseBrowserApiKey(
+    async () => {
+      calls += 1
+      return calls === 1
+        ? { selected: "22", confirmed: false, visible: true }
+        : { selected: "22", confirmed: true, visible: true }
+    },
+    keys,
+    1000,
+    { pollMs: 1, emptyGraceMs: 100 },
+  )
+  assert.equal(chosen, "22")
+  assert.equal(calls, 2)
+
+  const single = await chooseBrowserApiKey(async () => {
+    throw new Error("single-key selection should not touch the page")
+  }, [keys[1]], 1000)
+  assert.equal(single, "22")
 })

@@ -12,13 +12,14 @@
 //   3. 余额与额度查询（/api/v1/auth/me、/api/v1/usage/dashboard/stats、/api/v1/subscriptions/active）
 //   4. 网关模型拉取与对话代理（https://z.hubway.cc/v1）
 
-import { openBrowserSession } from "./browser.mjs"
+import { chooseBrowserApiKey, openBrowserSession } from "./browser.mjs"
 
 const PROVIDER = "hubway"
 const PANEL_SITE = "https://hubway.cc"
 const GATEWAY_BASE = "https://z.hubway.cc/v1"
 const BEIJING_TZ = "Asia/Shanghai"
 const DEFAULT_KEY_NAME = "agent2api-hubway"
+const UNAVAILABLE_KEY_STATUS = /(?:disabled|inactive|expired|revoked|banned|deleted|禁用|停用|失效|过期|已删|封禁)/i
 
 const ICON_DATA_URI =
   "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiBmaWxsPSJub25lIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYmciIHgxPSIxMiIgeTE9IjgiIHgyPSIxMTYiIHkyPSIxMjAiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzBEMUYyNCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMwNzExMTYiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImFjY2VudCIgeDE9IjI4IiB5MT0iMjQiIHgyPSIxMDAiIHkyPSIxMDQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzJERDRCRiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMwRDk0ODgiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxyZWN0IHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiByeD0iMjgiIGZpbGw9InVybCgjYmcpIi8+CiAgPHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjEyMiIgaGVpZ2h0PSIxMjIiIHJ4PSIyNSIgc3Ryb2tlPSIjMUUzQTQyIiBzdHJva2Utd2lkdGg9IjIiLz4KICA8cGF0aCBkPSJNMzYgMzJWOTZNOTIgMzJWOTZNMzYgNjRIOTIiIHN0cm9rZT0idXJsKCNhY2NlbnQpIiBzdHJva2Utd2lkdGg9IjE0IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSI5MiIgY3k9IjMyIiByPSI4IiBmaWxsPSIjNUVFQUQ0Ii8+Cjwvc3ZnPg=="
@@ -280,6 +281,176 @@ function extractList(data) {
   return []
 }
 
+function maskApiKey(raw) {
+  const key = str(raw)
+  if (!key) return ""
+  if (key.length <= 8) return `${key.slice(0, 2)}...${key.slice(-2)}`
+  return `${key.slice(0, 6)}...${key.slice(-4)}`
+}
+
+function normalizePanelApiKey(item, index = 0) {
+  if (!item || typeof item !== "object") return null
+  const key = str(item.key)
+  if (!key) return null
+  const group = item.group && typeof item.group === "object" ? item.group : {}
+  const status = str(item.status ?? item.state)
+  const groupId = Number(item.group_id ?? item.groupId ?? group.id) || 0
+  const groupName =
+    str(item.group_name ?? item.groupName) ||
+    str(group.name ?? group.display_name ?? group.label) ||
+    (groupId ? `分组 ${groupId}` : "")
+  const id = str(String(item.id ?? item.key_id ?? item.keyId ?? item.uuid ?? ""))
+  const name =
+    str(item.name ?? item.label ?? item.remark ?? item.title) || (id ? `Key #${id}` : `Key ${index + 1}`)
+  const disabled =
+    item.enabled === false ||
+    item.disabled === true ||
+    item.is_active === false ||
+    item.isActive === false ||
+    UNAVAILABLE_KEY_STATUS.test(status)
+  return {
+    id,
+    name,
+    key,
+    maskedKey: maskApiKey(key),
+    groupId,
+    groupName,
+    status,
+    usable: key.startsWith("sk-") && !disabled,
+  }
+}
+
+function usablePanelApiKeys(keys) {
+  return (Array.isArray(keys) ? keys : []).filter((item) => item?.usable && item?.key)
+}
+
+function publicPanelApiKeys(keys) {
+  return usablePanelApiKeys(keys).map((item) => ({
+    id: item.id,
+    name: item.name,
+    groupId: item.groupId,
+    groupName: item.groupName,
+    maskedKey: item.maskedKey,
+    status: item.status,
+  }))
+}
+
+function matchPanelApiKey(keys, { preferredKeyId = "", preferredKeyName = "", allowSingle = true } = {}) {
+  const usable = usablePanelApiKeys(keys)
+  const wantedId = str(preferredKeyId)
+  const wantedName = str(preferredKeyName)
+  const preferredRequested = Boolean(wantedId || wantedName)
+  let key = null
+
+  if (wantedId) {
+    key =
+      usable.find((item) => item.id === wantedId || item.name.toLowerCase() === wantedId.toLowerCase()) ||
+      null
+  }
+  if (!key && wantedName) {
+    const lowered = wantedName.toLowerCase()
+    const exact = usable.filter((item) => item.name.toLowerCase() === lowered)
+    const partial = usable.filter((item) => item.name.toLowerCase().includes(lowered))
+    key = exact.length === 1 ? exact[0] : partial.length === 1 ? partial[0] : null
+  }
+  if (!key && !preferredRequested && allowSingle && usable.length === 1) key = usable[0]
+
+  return {
+    key,
+    usable,
+    preferredRequested,
+    missingPreferred: preferredRequested && !key,
+  }
+}
+
+async function listPanelApiKeys(
+  panelBase,
+  token,
+  { signal, fetchImpl = fetch, pageSize = 100 } = {},
+) {
+  const listRes = await panelRequest(panelBase, "/keys", {
+    token,
+    query: { page: 1, page_size: pageSize },
+    signal,
+    fetchImpl,
+  })
+  if (!listRes.ok) {
+    return {
+      ok: false,
+      status: listRes.status,
+      message: listRes.message || `HTTP ${listRes.status}`,
+      keys: [],
+    }
+  }
+  const keys = extractList(listRes.data)
+    .map((item, index) => normalizePanelApiKey(item, index))
+    .filter(Boolean)
+  return { ok: true, keys }
+}
+
+async function createPanelApiKey(panelBase, token, { signal, fetchImpl = fetch } = {}) {
+  const groupsRes = await panelRequest(panelBase, "/groups/available", {
+    token,
+    signal,
+    fetchImpl,
+  })
+  const groups = groupsRes.ok ? extractList(groupsRes.data) : []
+  const activeGroup = groups.find((group) => {
+    const status = str(group?.status).toLowerCase()
+    return Number(group?.id) > 0 && (!status || !UNAVAILABLE_KEY_STATUS.test(status))
+  })
+  const groupId = Number(activeGroup?.id) || 0
+  if (!groupId) return null
+
+  const createRes = await panelRequest(panelBase, "/keys", {
+    method: "POST",
+    token,
+    body: { name: DEFAULT_KEY_NAME, group_id: groupId },
+    signal,
+    fetchImpl,
+  })
+  const createdKey = str(createRes.data?.key)
+  if (!createRes.ok || !createdKey.startsWith("sk-")) return null
+
+  return {
+    id: str(String(createRes.data?.id ?? createRes.data?.key_id ?? "")),
+    name: str(createRes.data?.name) || DEFAULT_KEY_NAME,
+    key: createdKey,
+    maskedKey: maskApiKey(createdKey),
+    groupId,
+    groupName:
+      str(activeGroup?.name ?? activeGroup?.display_name ?? activeGroup?.label) ||
+      `分组 ${groupId}`,
+    status: str(createRes.data?.status ?? createRes.data?.state) || "active",
+    usable: true,
+  }
+}
+
+function panelApiKeyMetadata(selected, keys) {
+  const availableApiKeys = publicPanelApiKeys(keys)
+  return {
+    ...(selected?.key ? { apiKey: selected.key } : {}),
+    ...(selected?.id ? { apiKeyId: selected.id } : {}),
+    ...(selected?.name ? { apiKeyName: selected.name } : {}),
+    ...(selected?.groupId ? { groupId: selected.groupId } : {}),
+    ...(selected?.groupName ? { groupName: selected.groupName } : {}),
+    ...(availableApiKeys.length ? { availableApiKeys } : {}),
+  }
+}
+
+function panelResolutionMetadata(resolved) {
+  return {
+    ...(resolved?.apiKey ? { apiKey: resolved.apiKey } : {}),
+    ...(resolved?.apiKeyId ? { apiKeyId: resolved.apiKeyId } : {}),
+    ...(resolved?.apiKeyName ? { apiKeyName: resolved.apiKeyName } : {}),
+    ...(resolved?.groupId ? { groupId: resolved.groupId } : {}),
+    ...(resolved?.groupName ? { groupName: resolved.groupName } : {}),
+    ...(resolved?.availableApiKeys?.length
+      ? { availableApiKeys: resolved.availableApiKeys }
+      : {}),
+  }
+}
+
 async function panelRequest(
   panelBase,
   path,
@@ -384,63 +555,68 @@ async function fetchProfile(panelBase, token, signal, fetchImpl = fetch) {
 async function resolvePanelApiKey(
   panelBase,
   token,
-  { autoCreate = true, signal, fetchImpl = fetch } = {},
+  {
+    autoCreate = true,
+    preferredKeyId = "",
+    preferredKeyName = "",
+    allowSingle = true,
+    signal,
+    fetchImpl = fetch,
+  } = {},
 ) {
+  let listed
   try {
-    const listRes = await panelRequest(panelBase, "/keys", {
-      token,
-      query: { page: 1, page_size: 20 },
-      signal,
-      fetchImpl,
-    })
-    if (listRes.ok) {
-      const keys = extractList(listRes.data)
-      const isUsable = (item) => {
-        const status = str(item?.status).toLowerCase()
-        const keyStr = str(item?.key)
-        return keyStr.startsWith("sk-") && (!status || status === "active" || status === "enabled")
-      }
-      const preferred =
-        keys.find((item) => isUsable(item) && Number(item?.group_id) > 0) || keys.find(isUsable)
-      if (preferred) {
-        return {
-          apiKey: str(preferred.key),
-          groupId: Number(preferred.group_id) || 0,
-        }
-      }
+    listed = await listPanelApiKeys(panelBase, token, { signal, fetchImpl })
+  } catch (err) {
+    return {
+      apiKey: "",
+      groupId: 0,
+      availableApiKeys: [],
+      usableCount: 0,
+      needsSelection: false,
+      listError: String(err?.message ?? err),
     }
-  } catch {}
+  }
 
-  if (!autoCreate) return { apiKey: "", groupId: 0 }
-
-  try {
-    const groupsRes = await panelRequest(panelBase, "/groups/available", {
-      token,
-      signal,
-      fetchImpl,
-    })
-    const groups = groupsRes.ok ? extractList(groupsRes.data) : []
-    const activeGroup = groups.find((group) => {
-      const status = str(group?.status).toLowerCase()
-      return Number(group?.id) > 0 && (!status || status === "active" || status === "enabled")
-    })
-    const groupId = Number(activeGroup?.id) || 0
-    if (!groupId) return { apiKey: "", groupId: 0 }
-
-    const createRes = await panelRequest(panelBase, "/keys", {
-      method: "POST",
-      token,
-      body: { name: DEFAULT_KEY_NAME, group_id: groupId },
-      signal,
-      fetchImpl,
-    })
-    const createdKey = str(createRes.data?.key)
-    if (createRes.ok && createdKey.startsWith("sk-")) {
-      return { apiKey: createdKey, groupId }
+  if (!listed.ok) {
+    return {
+      apiKey: "",
+      groupId: 0,
+      availableApiKeys: [],
+      usableCount: 0,
+      needsSelection: false,
+      listError: listed.message,
     }
-  } catch {}
+  }
 
-  return { apiKey: "", groupId: 0 }
+  const matched = matchPanelApiKey(listed.keys, {
+    preferredKeyId,
+    preferredKeyName,
+    allowSingle,
+  })
+  let selected = matched.key
+  let created = false
+
+  if (!selected && !matched.preferredRequested && autoCreate && matched.usable.length === 0) {
+    try {
+      selected = await createPanelApiKey(panelBase, token, { signal, fetchImpl })
+      created = Boolean(selected)
+    } catch {}
+  }
+
+  const allKeys = selected && !listed.keys.includes(selected) ? [...listed.keys, selected] : listed.keys
+  return {
+    apiKey: selected?.key || "",
+    apiKeyId: selected?.id || "",
+    apiKeyName: selected?.name || "",
+    groupId: selected?.groupId || 0,
+    groupName: selected?.groupName || "",
+    availableApiKeys: publicPanelApiKeys(allKeys),
+    usableCount: matched.usable.length + (created ? 1 : 0),
+    needsSelection: !selected && matched.usable.length > 1,
+    missingPreferred: !selected && matched.missingPreferred,
+    created,
+  }
 }
 
 function buildUpdatedAuth(auth, updates) {
@@ -454,6 +630,15 @@ function buildUpdatedAuth(auth, updates) {
     ...(nextRefreshToken ? { refreshToken: nextRefreshToken } : {}),
     ...(nextApiKey ? { apiKey: nextApiKey } : {}),
     ...(nextExpires ? { tokenExpiresAt: nextExpires } : {}),
+  }
+  for (const field of [
+    "apiKeyId",
+    "apiKeyName",
+    "groupId",
+    "groupName",
+    "availableApiKeys",
+  ]) {
+    if (Object.hasOwn(updates, field)) nextMeta[field] = updates[field]
   }
 
   if (auth?.type === "oauth" || "refresh" in (auth ?? {})) {
@@ -573,6 +758,12 @@ export const _internal = {
   computePendingGrants,
   parseTokenInput,
   extractList,
+  maskApiKey,
+  normalizePanelApiKey,
+  listPanelApiKeys,
+  matchPanelApiKey,
+  panelApiKeyMetadata,
+  panelResolutionMetadata,
   apiKeyOf,
   panelTokenOf,
   refreshTokenOf,
@@ -647,17 +838,17 @@ export const HubwayPlugin = async (input, options = {}) => {
       options: [
         {
           key: "autoCreateKey",
-          label: "登录时自动获取或创建 API Key",
+          label: "无可用 API Key 时自动创建",
           description:
-            "使用浏览器或网页令牌登录时，自动读取已有 API Key 或在可用分组创建一个 Key，用于模型列表与网关对话。",
+            "登录时读取账号已有 API Key；有多把时由你选择，完全没有可用 Key 时才自动在可用分组创建一个。",
           default: true,
           labels: {
-            zh: "登录时自动获取或创建 API Key",
-            en: "Auto-fetch or create API key on sign-in",
+            zh: "无可用 API Key 时自动创建",
+            en: "Create an API key only when none is available",
           },
           descriptions: {
-            zh: "使用浏览器或网页令牌登录时，自动读取已有 API Key 或在可用分组创建一个 Key，用于模型列表与网关对话。",
-            en: "Automatically fetch or create an active API key during browser or web-token sign-in.",
+            zh: "登录时读取账号已有 API Key；有多把时由你选择，完全没有可用 Key 时才自动在可用分组创建一个。",
+            en: "Read existing account API keys on sign-in. Multiple keys are selected by the user; a new key is created only when none is available.",
           },
         },
       ],
@@ -696,13 +887,15 @@ export const HubwayPlugin = async (input, options = {}) => {
         }
 
         let apiKey = apiKeyOf(auth)
-        let groupId = Number(auth?.metadata?.groupId) || 0
-        if (!apiKey && shouldAutoCreateKey()) {
+        let keyMetadata = {}
+        if (!apiKey) {
           const resolved = await resolvePanelApiKey(panelBase, renewed.accessToken, {
-            autoCreate: true,
+            autoCreate: shouldAutoCreateKey(),
+            preferredKeyId: str(auth?.metadata?.apiKeyId),
+            preferredKeyName: str(auth?.metadata?.apiKeyName),
           })
           apiKey = resolved.apiKey
-          groupId = resolved.groupId || groupId
+          keyMetadata = panelResolutionMetadata(resolved)
         }
 
         return {
@@ -715,8 +908,7 @@ export const HubwayPlugin = async (input, options = {}) => {
             panelToken: renewed.accessToken,
             refreshToken: renewed.refreshToken,
             ...(renewed.expiresAt ? { tokenExpiresAt: renewed.expiresAt } : {}),
-            ...(apiKey ? { apiKey } : {}),
-            ...(groupId ? { groupId } : {}),
+            ...keyMetadata,
           },
         }
       },
@@ -732,7 +924,7 @@ export const HubwayPlugin = async (input, options = {}) => {
             return {
               url: "",
               instructions:
-                "请在弹出的浏览器窗口中登录 HUBWAY（hubway.cc），完成验证后插件会自动读取会话并关闭窗口。",
+                "请在弹出的浏览器窗口中登录 HUBWAY（hubway.cc）。若账号有多把 API Key，窗口内会显示 Key 选择列表；选择完成后插件会自动读取会话并关闭窗口。",
               method: "auto",
               opened: true,
               callback: async (_code, meta, argSignal) => {
@@ -761,15 +953,34 @@ export const HubwayPlugin = async (input, options = {}) => {
                   const name = username || email || (uid ? `HUBWAY #${uid}` : "HUBWAY")
                   const expiresAt = found.expiresAt || jwtExpMs(found.accessToken)
 
-                  const { apiKey, groupId } = await resolvePanelApiKey(
-                    panelBase,
-                    found.accessToken,
-                    { autoCreate: shouldAutoCreateKey(), signal },
-                  )
+                  let resolved = await resolvePanelApiKey(panelBase, found.accessToken, {
+                    autoCreate: shouldAutoCreateKey(),
+                    signal,
+                  })
+                  if (resolved.needsSelection) {
+                    const selectedKey = await chooseBrowserApiKey(
+                      (expression) => session.evaluate(expression),
+                      resolved.availableApiKeys,
+                      5 * 60 * 1000,
+                      { signal },
+                    )
+                    if (!selectedKey) {
+                      return {
+                        type: "failed",
+                        error:
+                          "HUBWAY 账号有多把可用 API Key，但登录窗口已关闭或未完成选择。请重新登录并选择用于模型的 Key。",
+                      }
+                    }
+                    resolved = await resolvePanelApiKey(panelBase, found.accessToken, {
+                      autoCreate: shouldAutoCreateKey(),
+                      preferredKeyId: selectedKey,
+                      signal,
+                    })
+                  }
 
                   return {
                     type: "success",
-                    access: apiKey,
+                    access: resolved.apiKey,
                     refresh: found.refreshToken || "",
                     expires: expiresAt,
                     panelToken: found.accessToken,
@@ -784,8 +995,7 @@ export const HubwayPlugin = async (input, options = {}) => {
                       panelToken: found.accessToken,
                       refreshToken: found.refreshToken || "",
                       tokenExpiresAt: expiresAt,
-                      apiKey,
-                      ...(groupId ? { groupId } : {}),
+                      ...panelResolutionMetadata(resolved),
                     },
                   }
                 } catch (err) {
@@ -820,11 +1030,54 @@ export const HubwayPlugin = async (input, options = {}) => {
             {
               type: "password",
               key: "apiKey",
-              message: "API key（可选，留空自动从面板读取/创建）",
+              message: "手动填写 API Key（可选；填写后优先使用）",
               placeholder: "sk-...",
               optional: true,
             },
           ],
+          async ask(inputs) {
+            const parsed = parseTokenInput(inputs?.accessToken)
+            let token = parsed?.accessToken
+            if (!token || str(inputs?.apiKey)) return null
+            try {
+              const listSignal = AbortSignal.timeout(5000)
+              let listed = await listPanelApiKeys(panelBase, token, { signal: listSignal })
+              if (!listed.ok && (listed.status === 401 || listed.status === 403)) {
+                const refreshToken = str(inputs?.refreshToken) || parsed.refreshToken
+                if (refreshToken) {
+                  const renewed = await refreshPanelSession(panelBase, refreshToken, listSignal)
+                  if (renewed.ok) {
+                    token = renewed.accessToken
+                    listed = await listPanelApiKeys(panelBase, token, { signal: listSignal })
+                  }
+                }
+              }
+              if (!listed.ok) return null
+              const options = []
+              const seen = new Set()
+              for (const item of usablePanelApiKeys(listed.keys)) {
+                const value = item.id || item.name
+                if (!value || seen.has(value)) continue
+                seen.add(value)
+                options.push({
+                  value,
+                  label: [item.name, item.groupName, item.maskedKey].filter(Boolean).join(" · "),
+                })
+              }
+              if (!options.length) return null
+              const previous = str(inputs?.apiKeyId)
+              const preferred = options.find((option) => option.value === previous)?.value
+              return {
+                key: "apiKeyId",
+                type: "select",
+                label: "选择用于模型列表与对话的 API Key",
+                options,
+                default: preferred || (options.length === 1 ? options[0].value : undefined),
+              }
+            } catch {
+              return null
+            }
+          },
           authorize: async (inputs, ctx) => {
             const parsed = parseTokenInput(inputs?.accessToken)
             if (!parsed?.accessToken) {
@@ -858,14 +1111,47 @@ export const HubwayPlugin = async (input, options = {}) => {
             const name = username || email || (uid ? `HUBWAY #${uid}` : "HUBWAY")
             const expiresAt = parsed.expiresAt || jwtExpMs(accessToken)
 
-            let groupId = 0
-            if (!manualKey) {
+            let keyMetadata = {}
+            if (manualKey) {
+              let listedKeys = []
+              try {
+                const listed = await listPanelApiKeys(panelBase, accessToken, { signal })
+                if (listed.ok) listedKeys = listed.keys
+              } catch {}
+              const matchedKey = listedKeys.find((item) => item.key === manualKey)
+              keyMetadata = panelApiKeyMetadata(
+                matchedKey || {
+                  id: "",
+                  name: "手动填写的 API Key",
+                  key: manualKey,
+                  maskedKey: maskApiKey(manualKey),
+                  groupId: 0,
+                  groupName: "",
+                  status: "",
+                  usable: manualKey.startsWith("sk-"),
+                },
+                listedKeys,
+              )
+            } else {
               const resolved = await resolvePanelApiKey(panelBase, accessToken, {
                 autoCreate: shouldAutoCreateKey(),
+                preferredKeyId: str(inputs?.apiKeyId),
                 signal,
               })
+              if (resolved.missingPreferred) {
+                return {
+                  type: "failed",
+                  error: "所选 API Key 已不存在或已禁用，请重新登录并选择其他 Key。",
+                }
+              }
+              if (resolved.needsSelection) {
+                return {
+                  type: "failed",
+                  error: "该 HUBWAY 账号有多把可用 API Key，请重新登录并在下拉框中选择用于模型的 Key。",
+                }
+              }
               manualKey = resolved.apiKey
-              groupId = resolved.groupId
+              keyMetadata = panelResolutionMetadata(resolved)
             }
 
             return {
@@ -883,8 +1169,7 @@ export const HubwayPlugin = async (input, options = {}) => {
                 panelToken: accessToken,
                 refreshToken,
                 tokenExpiresAt: expiresAt,
-                apiKey: manualKey,
-                ...(groupId ? { groupId } : {}),
+                ...keyMetadata,
               },
             }
           },
@@ -918,11 +1203,33 @@ export const HubwayPlugin = async (input, options = {}) => {
         const auth = await getAuth()
         let key = apiKeyOf(auth)
         const token = panelTokenOf(auth)
-        if (!key && token && shouldAutoCreateKey()) {
-          const resolved = await resolvePanelApiKey(panelBase, token, { autoCreate: true })
+        if (!key && token) {
+          const resolved = await resolvePanelApiKey(panelBase, token, {
+            autoCreate: shouldAutoCreateKey(),
+            preferredKeyId: str(auth?.metadata?.apiKeyId),
+            preferredKeyName: str(auth?.metadata?.apiKeyName),
+          })
+          if (resolved.missingPreferred) {
+            throw Object.assign(
+              new Error("该 HUBWAY 账号保存的 API Key 已不存在或已禁用，请重新登录并选择其他 Key。"),
+              { status: 401 },
+            )
+          }
+          if (resolved.listError) {
+            throw Object.assign(
+              new Error(`读取 HUBWAY API Key 列表失败：${resolved.listError}`),
+              { status: 502 },
+            )
+          }
+          if (resolved.needsSelection) {
+            throw Object.assign(
+              new Error("该 HUBWAY 账号有多把可用 API Key，请重新登录并选择用于模型的 Key。"),
+              { status: 401 },
+            )
+          }
           if (resolved.apiKey) {
             key = resolved.apiKey
-            await persistAuth(input, auth, { apiKey: key })
+            await persistAuth(input, auth, panelResolutionMetadata(resolved))
           }
         }
         return {
@@ -1317,9 +1624,11 @@ export const HubwayPlugin = async (input, options = {}) => {
         const auth = ctx.auth ?? {}
         let key = apiKeyOf(auth)
         const token = panelTokenOf(auth)
-        if (!key && token && shouldAutoCreateKey()) {
+        if (!key && token) {
           const resolved = await resolvePanelApiKey(panelBase, token, {
-            autoCreate: true,
+            autoCreate: shouldAutoCreateKey(),
+            preferredKeyId: str(auth?.metadata?.apiKeyId),
+            preferredKeyName: str(auth?.metadata?.apiKeyName),
             signal: ctx.signal,
           })
           if (resolved.apiKey) key = resolved.apiKey

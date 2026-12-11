@@ -1,7 +1,7 @@
 {
   "name": "magpie-plugin-hubway",
-  "version": "0.1.0",
-  "description": "HUBWAY (hubway.cc) 独立提供商插件：集成浏览器一键登录与网页令牌登录、多账号、余额与额度查询、每日签到福利与网关对话",
+  "version": "0.1.1",
+  "description": "HUBWAY (hubway.cc) 独立提供商插件：浏览器与网页令牌登录、账号 API Key 选择、多账号、余额额度、每日签到与网关对话",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -37,8 +37,8 @@
     "name": "HUBWAY",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiBmaWxsPSJub25lIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYmciIHgxPSIxMiIgeTE9IjgiIHgyPSIxMTYiIHkyPSIxMjAiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzBEMUYyNCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMwNzExMTYiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImFjY2VudCIgeDE9IjI4IiB5MT0iMjQiIHgyPSIxMDAiIHkyPSIxMDQiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzJERDRCRiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMwRDk0ODgiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxyZWN0IHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiByeD0iMjgiIGZpbGw9InVybCgjYmcpIi8+CiAgPHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjEyMiIgaGVpZ2h0PSIxMjIiIHJ4PSIyNSIgc3Ryb2tlPSIjMUUzQTQyIiBzdHJva2Utd2lkdGg9IjIiLz4KICA8cGF0aCBkPSJNMzYgMzJWOTZNOTIgMzJWOTZNMzYgNjRIOTIiIHN0cm9rZT0idXJsKCNhY2NlbnQpIiBzdHJva2Utd2lkdGg9IjE0IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICA8Y2lyY2xlIGN4PSI5MiIgY3k9IjMyIiByPSI4IiBmaWxsPSIjNUVFQUQ0Ii8+Cjwvc3ZnPg==",
     "summary": {
-      "zh": "HUBWAY（hubway.cc）独立插件：集成浏览器一键登录与网页令牌登录，支持多账号、余额与额度查询、每日签到自动领取与网关对话。",
-      "en": "HUBWAY (hubway.cc) standalone plugin with browser and web-token sign-in, multi-account support, balance and quota lookup, automatic daily check-in, and gateway chat."
+      "zh": "HUBWAY（hubway.cc）独立插件：支持浏览器与网页令牌登录、账号已有 API Key 选择、多账号、余额与额度查询、每日签到自动领取与网关对话。",
+      "en": "HUBWAY (hubway.cc) standalone plugin with browser and web-token sign-in, selectable account API keys, multi-account support, balance and quota lookup, automatic daily check-in, and gateway chat."
     },
     "maxConcurrency": 4,
     "options": {
