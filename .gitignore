@@ -1,0 +1,7 @@
+*.tgz
+*.tar.gz
+node_modules/
+.sandbox/
+.DS_Store
+Thumbs.db
+AGENTS.md
