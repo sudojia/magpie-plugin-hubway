@@ -307,7 +307,7 @@ export async function chooseBrowserApiKey(
   evaluate,
   keys,
   timeoutMs,
-  { pollMs = 500, emptyGraceMs = 15_000, signal } = {},
+  { pollMs = 400, emptyGraceMs = 15_000, signal } = {},
 ) {
   const choices = (Array.isArray(keys) ? keys : []).filter((item) => item?.id || item?.name)
   if (!choices.length) return null
@@ -377,7 +377,7 @@ const READ_SESSION_EXPR = `(() => {
 export async function waitForBrowserSession(
   evaluate,
   timeoutMs,
-  { isActive = () => true, pollMs = 750, fatalGraceMs = 4000, signal } = {},
+  { isActive = () => true, pollMs = 400, fatalGraceMs = 4000, signal } = {},
 ) {
   const deadline = Date.now() + timeoutMs
   let lastFatalText = ""

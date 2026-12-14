@@ -675,7 +675,9 @@ async function persistAuth(input, auth, updates) {
 function inferModelSpec(id, row = {}) {
   const lower = id.toLowerCase()
   const seed = SEED_MODELS[id]
-  let npm = "@ai-sdk/openai-compatible"
+  // 统一走 OpenAI 原生 Responses（/v1/responses），与 HUBWAY 网关的规范入口保持一致；
+  // 不声明 @ai-sdk/openai-compatible，避免落到 Chat Completions 兼容路径。
+  let npm = "@ai-sdk/openai"
   let context = 128000
   let output = 32768
   let reasoning = false
@@ -704,7 +706,7 @@ function inferModelSpec(id, row = {}) {
     imageIn = !lower.includes("spark")
     variants = { low: {}, medium: {}, high: {}, xhigh: {} }
   } else if (lower.startsWith("gpt-4")) {
-    npm = "@ai-sdk/openai-compatible"
+    npm = "@ai-sdk/openai"
     context = 128000
     output = 16384
     imageIn = true
@@ -798,6 +800,49 @@ export const HubwayPlugin = async (input, options = {}) => {
     }
   }
 
+  // 短 TTL 内存缓存：模型列表和 Key 解析在对话期间会被宿主反复调用，
+  // 每次都打网关会直接拖慢首字（网关单次往返 0.8–1.6s）。
+  const modelCache = { at: 0, key: "", models: null }
+  const keyResolutionCache = new Map()
+  const usageCache = new Map()
+  const askCache = new Map()
+  const MODEL_CACHE_MS = 10 * 60_000
+  const KEY_CACHE_MS = 5 * 60_000
+  const USAGE_CACHE_MS = 60_000
+  const ASK_CACHE_MS = 30_000
+
+  function cachedKeyResolution(token, preferredKeyId, preferredKeyName) {
+    const cacheKey = `${token}|${str(preferredKeyId)}|${str(preferredKeyName)}`
+    const hit = keyResolutionCache.get(cacheKey)
+    if (hit && Date.now() - hit.at < KEY_CACHE_MS) return hit.value
+    keyResolutionCache.delete(cacheKey)
+    return null
+  }
+
+  function rememberKeyResolution(token, preferredKeyId, preferredKeyName, value) {
+    if (!value?.apiKey || value.needsSelection || value.missingPreferred) return
+    keyResolutionCache.set(`${token}|${str(preferredKeyId)}|${str(preferredKeyName)}`, {
+      at: Date.now(),
+      value,
+    })
+  }
+
+  // 并发请求（如 checkin 并行拉 access + overview）同时 401 时只续期一次，
+  // 避免重复消耗 refresh_token（服务端通常会轮换，第二个旧 token 会被判失效）。
+  const inflightRefresh = new Map()
+
+  async function refreshOnce(refreshToken) {
+    const key = str(refreshToken)
+    if (!key) return refreshPanelSession(panelBase, refreshToken)
+    const running = inflightRefresh.get(key)
+    if (running) return running
+    const task = refreshPanelSession(panelBase, key).finally(() => {
+      inflightRefresh.delete(key)
+    })
+    inflightRefresh.set(key, task)
+    return task
+  }
+
   async function runWithPanelRefresh(auth, fn) {
     let token = panelTokenOf(auth)
     if (!token) return { missingToken: true }
@@ -806,7 +851,7 @@ export const HubwayPlugin = async (input, options = {}) => {
 
     const rt = refreshTokenOf(auth)
     if (!rt) return { res, auth, token, expired: true }
-    const renewed = await refreshPanelSession(panelBase, rt)
+    const renewed = await refreshOnce(rt)
     if (!renewed.ok) {
       return { res, auth, token, expired: renewed.expired, refreshError: renewed.message }
     }
@@ -824,7 +869,7 @@ export const HubwayPlugin = async (input, options = {}) => {
       cfg.provider ??= {}
       cfg.provider[PROVIDER] ??= {
         name: "HUBWAY",
-        npm: "@ai-sdk/openai-compatible",
+        npm: "@ai-sdk/openai",
         api: baseUrl,
         models: Object.fromEntries(
           Object.entries(SEED_MODELS).map(([id, spec]) => [id, modelEntry(spec, baseUrl)]),
@@ -1041,15 +1086,32 @@ export const HubwayPlugin = async (input, options = {}) => {
             let token = parsed?.accessToken
             if (!token || str(inputs?.apiKey)) return null
             try {
-              const listSignal = AbortSignal.timeout(5000)
-              let listed = await listPanelApiKeys(panelBase, token, { signal: listSignal })
+              // 宿主会在输入时反复调用 ask；同一令牌 30 秒内复用结果，避免每次按键都打 /keys。
+              const askKey = `${token}|${str(inputs?.refreshToken)}`
+              const cachedAsk = askCache.get(askKey)
+              if (cachedAsk && Date.now() - cachedAsk.at < ASK_CACHE_MS) return cachedAsk.value
+              const remember = (value) => {
+                askCache.set(askKey, { at: Date.now(), value })
+                return value
+              }
+
+              // 每次调用单独计时，避免两次往返共享同一个 5s 预算。
+              let listed = await listPanelApiKeys(panelBase, token, {
+                signal: AbortSignal.timeout(6000),
+              })
               if (!listed.ok && (listed.status === 401 || listed.status === 403)) {
                 const refreshToken = str(inputs?.refreshToken) || parsed.refreshToken
                 if (refreshToken) {
-                  const renewed = await refreshPanelSession(panelBase, refreshToken, listSignal)
+                  const renewed = await refreshPanelSession(
+                    panelBase,
+                    refreshToken,
+                    AbortSignal.timeout(6000),
+                  )
                   if (renewed.ok) {
                     token = renewed.accessToken
-                    listed = await listPanelApiKeys(panelBase, token, { signal: listSignal })
+                    listed = await listPanelApiKeys(panelBase, token, {
+                      signal: AbortSignal.timeout(6000),
+                    })
                   }
                 }
               }
@@ -1068,13 +1130,13 @@ export const HubwayPlugin = async (input, options = {}) => {
               if (!options.length) return null
               const previous = str(inputs?.apiKeyId)
               const preferred = options.find((option) => option.value === previous)?.value
-              return {
+              return remember({
                 key: "apiKeyId",
                 type: "select",
                 label: "选择用于模型列表与对话的 API Key",
                 options,
                 default: preferred || (options.length === 1 ? options[0].value : undefined),
-              }
+              })
             } catch {
               return null
             }
@@ -1205,11 +1267,15 @@ export const HubwayPlugin = async (input, options = {}) => {
         let key = apiKeyOf(auth)
         const token = panelTokenOf(auth)
         if (!key && token) {
-          const resolved = await resolvePanelApiKey(panelBase, token, {
-            autoCreate: shouldAutoCreateKey(),
-            preferredKeyId: str(auth?.metadata?.apiKeyId),
-            preferredKeyName: str(auth?.metadata?.apiKeyName),
-          })
+          const preferredKeyId = str(auth?.metadata?.apiKeyId)
+          const preferredKeyName = str(auth?.metadata?.apiKeyName)
+          const resolved =
+            cachedKeyResolution(token, preferredKeyId, preferredKeyName) ??
+            (await resolvePanelApiKey(panelBase, token, {
+              autoCreate: shouldAutoCreateKey(),
+              preferredKeyId,
+              preferredKeyName,
+            }))
           if (resolved.missingPreferred) {
             throw Object.assign(
               new Error("该 HUBWAY 账号保存的 API Key 已不存在或已禁用，请重新登录并选择其他 Key。"),
@@ -1230,6 +1296,7 @@ export const HubwayPlugin = async (input, options = {}) => {
           }
           if (resolved.apiKey) {
             key = resolved.apiKey
+            rememberKeyResolution(token, preferredKeyId, preferredKeyName, resolved)
             await persistAuth(input, auth, panelResolutionMetadata(resolved))
           }
         }
@@ -1269,7 +1336,17 @@ export const HubwayPlugin = async (input, options = {}) => {
           return { signIn: "expired", error: "缺少登录凭据", windows: [] }
         }
 
-        const querySignal = AbortSignal.timeout(4500)
+        // 账号页会反复触发 usage；60 秒内直接复用，避免每次打开都打 4 个上游接口。
+        const usageCacheKey = `${userIdOf(auth) || emailOf(auth) || ""}|${token.slice(-16)}`
+        const cachedUsage = usageCache.get(usageCacheKey)
+        if (cachedUsage && Date.now() - cachedUsage.at < USAGE_CACHE_MS) return cachedUsage.value
+
+        const finish = (value) => {
+          usageCache.set(usageCacheKey, { at: Date.now(), value })
+          return value
+        }
+
+        const querySignal = AbortSignal.timeout(7000)
         const read = (path) =>
           panelRequest(panelBase, path, { token, signal: querySignal }).catch((err) => ({
             ok: false,
@@ -1411,12 +1488,12 @@ export const HubwayPlugin = async (input, options = {}) => {
           }
         }
 
-        return {
+        return finish({
           user: str(user.email) || str(user.username) || emailOf(auth) || undefined,
           plan: planName,
           ...(Number.isFinite(balance) ? { balance: Number(balance.toFixed(4)) } : {}),
           windows,
-        }
+        })
       },
 
       async checkin(getAuth) {
@@ -1433,24 +1510,33 @@ export const HubwayPlugin = async (input, options = {}) => {
         }
 
         let accessCheck
+        let overviewWrapped
         try {
-          accessCheck = await runWithPanelRefresh(auth, (tk) =>
-            panelRequest(panelBase, "/checkins/access", { token: tk }),
-          )
+          // access 与 overview 相互独立，并行发起，省掉一次串行往返。
+          ;[accessCheck, overviewWrapped] = await Promise.all([
+            runWithPanelRefresh(auth, (tk) =>
+              panelRequest(panelBase, "/checkins/access", { token: tk, signal: AbortSignal.timeout(8000) }),
+            ),
+            runWithPanelRefresh(auth, (tk) =>
+              panelRequest(panelBase, "/checkins/overview", { token: tk, signal: AbortSignal.timeout(8000) }),
+            ),
+          ])
         } catch (err) {
           return { outcome: "failed", message: `无法连接 HUBWAY：${String(err?.message ?? err)}` }
         }
 
-        if (accessCheck.expired) {
+        const expiredCheck = accessCheck.expired ? accessCheck : overviewWrapped.expired ? overviewWrapped : null
+        if (expiredCheck) {
           return {
             outcome: "failed",
             signIn: "expired",
-            message: `网页会话已过期，请重新登录 HUBWAY${accessCheck.refreshError ? `（${accessCheck.refreshError}）` : ""}`,
+            message: `网页会话已过期，请重新登录 HUBWAY${expiredCheck.refreshError ? `（${expiredCheck.refreshError}）` : ""}`,
           }
         }
 
-        const currentAuth = accessCheck.auth ?? auth
-        let activeToken = accessCheck.token ?? token
+        // 并行刷新时可能有两条续期各自写回，以最近一次落盘的凭据为准。
+        const currentAuth = overviewWrapped.renewed ? overviewWrapped.auth : (accessCheck.auth ?? auth)
+        let activeToken = overviewWrapped.renewed ? overviewWrapped.token : (accessCheck.token ?? token)
 
         if (accessCheck.res?.status === 404) {
           return { outcome: "inactive", message: "当前站点未启用每日签到接口" }
@@ -1459,22 +1545,7 @@ export const HubwayPlugin = async (input, options = {}) => {
           return { outcome: "inactive", message: "当前账号暂未开放每日签到福利" }
         }
 
-        let overviewRes
-        try {
-          const wrapped = await runWithPanelRefresh(currentAuth, (tk) =>
-            panelRequest(panelBase, "/checkins/overview", { token: tk }),
-          )
-          if (wrapped.expired) {
-            return {
-              outcome: "failed",
-              signIn: "expired",
-              message: "网页会话已过期，请重新登录 HUBWAY",
-            }
-          }
-          overviewRes = wrapped.res
-        } catch (err) {
-          return { outcome: "failed", message: `读取签到概览失败：${String(err?.message ?? err)}` }
-        }
+        const overviewRes = overviewWrapped.res
 
         if (!overviewRes?.ok) {
           if (overviewRes?.status === 403) {
@@ -1523,9 +1594,10 @@ export const HubwayPlugin = async (input, options = {}) => {
             method: "POST",
             token: activeToken,
             body: {},
+            signal: AbortSignal.timeout(12_000),
           })
           if (claimRes.status === 401 && refreshTokenOf(currentAuth)) {
-            const renewed = await refreshPanelSession(panelBase, refreshTokenOf(currentAuth))
+            const renewed = await refreshOnce(refreshTokenOf(currentAuth))
             if (!renewed.ok) {
               return {
                 outcome: "failed",
@@ -1542,6 +1614,7 @@ export const HubwayPlugin = async (input, options = {}) => {
               method: "POST",
               token: renewed.accessToken,
               body: {},
+              signal: AbortSignal.timeout(12_000),
             })
             activeToken = renewed.accessToken
           }
@@ -1598,7 +1671,7 @@ export const HubwayPlugin = async (input, options = {}) => {
         try {
           const after = await panelRequest(panelBase, "/checkins/overview", {
             token: activeToken,
-            signal: AbortSignal.timeout(4000),
+            signal: AbortSignal.timeout(3000),
           })
           if (after.ok && after.data?.state?.checkins) {
             const afterToday = str(after.data.today) || today
@@ -1626,15 +1699,26 @@ export const HubwayPlugin = async (input, options = {}) => {
         let key = apiKeyOf(auth)
         const token = panelTokenOf(auth)
         if (!key && token) {
-          const resolved = await resolvePanelApiKey(panelBase, token, {
-            autoCreate: shouldAutoCreateKey(),
-            preferredKeyId: str(auth?.metadata?.apiKeyId),
-            preferredKeyName: str(auth?.metadata?.apiKeyName),
-            signal: ctx.signal,
-          })
-          if (resolved.apiKey) key = resolved.apiKey
+          const preferredKeyId = str(auth?.metadata?.apiKeyId)
+          const preferredKeyName = str(auth?.metadata?.apiKeyName)
+          const resolved =
+            cachedKeyResolution(token, preferredKeyId, preferredKeyName) ??
+            (await resolvePanelApiKey(panelBase, token, {
+              autoCreate: shouldAutoCreateKey(),
+              preferredKeyId,
+              preferredKeyName,
+              signal: ctx.signal,
+            }))
+          if (resolved.apiKey) {
+            key = resolved.apiKey
+            rememberKeyResolution(token, preferredKeyId, preferredKeyName, resolved)
+          }
         }
         if (!key) return info.models
+
+        if (modelCache.models && modelCache.key === key && Date.now() - modelCache.at < MODEL_CACHE_MS) {
+          return modelCache.models
+        }
 
         try {
           const res = await fetch(`${baseUrl}/models`, {
@@ -1642,12 +1726,12 @@ export const HubwayPlugin = async (input, options = {}) => {
               authorization: `Bearer ${key}`,
               accept: "application/json",
             },
-            signal: ctx.signal ?? AbortSignal.timeout(15_000),
+            signal: ctx.signal ?? AbortSignal.timeout(6_000),
           })
-          if (!res.ok) return info.models
+          if (!res.ok) return modelCache.models ?? info.models
           const payload = await res.json()
           const list = Array.isArray(payload?.data) ? payload.data : []
-          if (!list.length) return info.models
+          if (!list.length) return modelCache.models ?? info.models
 
           const models = {}
           for (const row of list) {
@@ -1655,9 +1739,14 @@ export const HubwayPlugin = async (input, options = {}) => {
             if (!id) continue
             models[id] = modelEntry(inferModelSpec(id, row), baseUrl)
           }
-          return Object.keys(models).length ? models : info.models
+          if (!Object.keys(models).length) return modelCache.models ?? info.models
+          modelCache.at = Date.now()
+          modelCache.key = key
+          modelCache.models = models
+          return models
         } catch {
-          return info.models
+          // 网关抖动时回落到上一次成功结果，避免模型列表整块消失。
+          return modelCache.models ?? info.models
         }
       },
     },

@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-hubway",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "HUBWAY (hubway.cc) 独立提供商插件：浏览器与网页令牌登录、账号 API Key 选择、多账号、余额额度、每日签到与网关对话",
   "type": "module",
   "main": "./index.mjs",
@@ -40,7 +40,7 @@
       "zh": "HUBWAY（hubway.cc）独立插件：支持浏览器与网页令牌登录、账号已有 API Key 选择、多账号、余额与额度查询、每日签到自动领取与网关对话。",
       "en": "HUBWAY (hubway.cc) standalone plugin with browser and web-token sign-in, selectable account API keys, multi-account support, balance and quota lookup, automatic daily check-in, and gateway chat."
     },
-    "maxConcurrency": 4,
+    "maxConcurrency": 8,
     "options": {
       "panelUrl": "https://hubway.cc",
       "baseUrl": "https://z.hubway.cc/v1"

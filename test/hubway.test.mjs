@@ -451,10 +451,13 @@ test("provider.models maps live gateway models and same() deduplicates accounts"
   const plugin = await HubwayPlugin(makeMockInput())
   const models = await plugin.provider.models({ models: {} }, { auth: { key: "sk-test" } })
   assert.equal(models["gpt-5.4"].api.npm, "@ai-sdk/openai")
+  assert.equal(models["gpt-5.4"].api.url, "https://z.hubway.cc/v1")
   assert.equal(models["claude-sonnet-4-6"].api.npm, "@ai-sdk/anthropic")
   assert.equal(models["gemini-2.5-pro"].api.npm, "@ai-sdk/google")
   assert.equal(models["gemini-2.5-pro"].api.url, "https://z.hubway.cc/v1beta")
-  assert.equal(models["deepseek-chat"].api.npm, "@ai-sdk/openai-compatible")
+  // 统一走 OpenAI 原生 Responses：OpenAI 系与非 OpenAI 系兜底都用 @ai-sdk/openai。
+  assert.equal(models["deepseek-chat"].api.npm, "@ai-sdk/openai")
+  assert.equal(models["deepseek-chat"].api.url, "https://z.hubway.cc/v1")
 
   assert.equal(plugin.auth.same({ uid: "10" }, { metadata: { userId: "10" } }), true)
   assert.equal(plugin.auth.same({ uid: "10" }, { uid: "11" }), false)
@@ -504,6 +507,144 @@ test("browser helpers build args, match CDP target, and honor abort signal", asy
     signal: ac.signal,
   })
   assert.equal(aborted, null)
+})
+
+test("usage reuses the cached dashboard within 60s instead of re-hitting four endpoints", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  let calls = 0
+  globalThis.fetch = async (url) => {
+    calls += 1
+    const u = new URL(String(url))
+    if (u.pathname === "/api/v1/auth/me") {
+      return jsonResponse({ code: 0, data: { id: 9, email: "cache@hubway.cc", balance: 3 } })
+    }
+    if (u.pathname === "/api/v1/checkins/overview") return jsonResponse({ code: 0, data: {} })
+    if (u.pathname === "/api/v1/usage/dashboard/stats") return jsonResponse({ code: 0, data: {} })
+    if (u.pathname === "/api/v1/subscriptions/active") return jsonResponse({ code: 0, data: [] })
+    throw new Error(`Unexpected fetch: ${u.href}`)
+  }
+
+  const plugin = await HubwayPlugin(makeMockInput())
+  const getAuth = async () => ({
+    type: "oauth",
+    access: "sk-cache-usage",
+    refresh: "rt-cache",
+    expires: 0,
+    panelToken: "jwt-cache-usage",
+    uid: "9",
+  })
+
+  const first = await plugin.auth.usage(getAuth)
+  assert.equal(first.balance, 3)
+  assert.equal(calls, 4)
+
+  const second = await plugin.auth.usage(getAuth)
+  assert.equal(second.balance, 3)
+  assert.equal(calls, 4)
+})
+
+test("checkin reuses one refresh_token when parallel panel calls both 401", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  let refreshCalls = 0
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(String(url))
+    const authHdr = new Headers(init?.headers).get("authorization")
+    if (u.pathname === "/api/v1/auth/refresh") {
+      refreshCalls += 1
+      return jsonResponse({
+        code: 0,
+        data: { access_token: "jwt-2", refresh_token: "rt-2", expires_in: 3600 },
+      })
+    }
+    if (u.pathname === "/api/v1/checkins/access") {
+      return authHdr === "Bearer jwt-1"
+        ? jsonResponse({ message: "expired" }, 401)
+        : jsonResponse({ code: 0, data: { visible: true } })
+    }
+    if (u.pathname === "/api/v1/checkins/overview") {
+      if (authHdr === "Bearer jwt-1") return jsonResponse({ message: "expired" }, 401)
+      return jsonResponse({
+        code: 0,
+        data: {
+          today: "2026-12-11",
+          state: {
+            scenario: "active",
+            checkins: [{ date: "2026-12-11" }],
+            grants: [
+              { id: "daily:2026-12-11", date: "2026-12-11", kind: "daily", cents: 50 },
+              { id: "visit:2026-12-11", date: "2026-12-11", kind: "visit", cents: 0 },
+            ],
+          },
+          portal: { rules: { enabled: true, daily: 50, visit: 0, milestones: [] } },
+        },
+      })
+    }
+    if (u.pathname === "/api/v1/checkins/claim") {
+      throw new Error(`already claimed today, must not claim: ${u.href}`)
+    }
+    throw new Error(`Unexpected fetch: ${u.href}`)
+  }
+
+  const plugin = await HubwayPlugin(makeMockInput())
+  const res = await plugin.auth.checkin(async () => ({
+    type: "oauth",
+    access: "sk-1",
+    refresh: "rt-1",
+    expires: 0,
+    panelToken: "jwt-1",
+  }))
+  assert.equal(res.outcome, "done")
+  assert.equal(refreshCalls, 1)
+})
+
+test("provider.models caches the gateway list and survives a gateway outage", async (t) => {
+  const origFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  let calls = 0
+  globalThis.fetch = async (url) => {
+    calls += 1
+    if (calls === 1) {
+      return jsonResponse({ data: [{ id: "gpt-5.4" }, { id: "deepseek-chat" }] })
+    }
+    throw new Error("gateway down")
+  }
+
+  const plugin = await HubwayPlugin(makeMockInput())
+  const info = { models: { fallback: { id: "fallback" } } }
+  const first = await plugin.provider.models(info, { auth: { key: "sk-cache" } })
+  assert.equal(first["gpt-5.4"].api.npm, "@ai-sdk/openai")
+
+  const second = await plugin.provider.models(info, { auth: { key: "sk-cache" } })
+  assert.equal(calls, 1)
+  assert.deepEqual(Object.keys(second).sort(), ["deepseek-chat", "gpt-5.4"])
+
+  // 换一把 Key 会绕过缓存；网关故障时回落到上次成功的列表，而非退回硬编码模型。
+  const third = await plugin.provider.models(info, { auth: { key: "sk-other" } })
+  assert.equal(calls, 2)
+  assert.deepEqual(Object.keys(third).sort(), ["deepseek-chat", "gpt-5.4"])
+
+  const fourth = await plugin.provider.models(info, { auth: { key: "sk-third" } })
+  assert.equal(calls, 3)
+  assert.deepEqual(Object.keys(fourth).sort(), ["deepseek-chat", "gpt-5.4"])
+})
+
+test("config declares OpenAI native Responses as the provider protocol", async () => {
+  const plugin = await HubwayPlugin(makeMockInput())
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.equal(cfg.provider.hubway.npm, "@ai-sdk/openai")
+  assert.equal(cfg.provider.hubway.api, "https://z.hubway.cc/v1")
 })
 
 test("auth.refresh renews session and marks signIn expired on 401", async (t) => {
